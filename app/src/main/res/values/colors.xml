@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_violet">#7C3AED</color>
+    <color name="brand_violet_dark">#6D28D9</color>
+
+    <color name="surface_bg">#F7F6FB</color>
+    <color name="card_bg">#FFFFFF</color>
+    <color name="card_stroke">#E6E2F0</color>
+    <color name="text_primary">#181524</color>
+    <color name="text_secondary">#5E5873</color>
+
+    <color name="status_active_bg">#E8F7EE</color>
+    <color name="status_active_accent">#15803D</color>
+
+    <color name="status_setup_bg">#FEF3C7</color>
+    <color name="status_setup_accent">#B45309</color>
+
+    <color name="status_paused_bg">#EDE9FE</color>
+    <color name="status_paused_accent">#6D28D9</color>
+</resources>
