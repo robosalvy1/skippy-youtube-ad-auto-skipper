@@ -559,4 +559,56 @@ class SkipButtonMatcherTest {
         assertEquals(MatchReason.EXPLICIT_SKIP_AD_LABEL, second?.matchedBy)
         assertTrue(first!!.identity.matchesSameControl(second!!.identity))
     }
+
+    @Test
+    fun standaloneNumericLabelDoesNotTriggerAdPlayingOrAuthorizeGenericSkip() {
+        val root = node(
+            id = 1,
+            viewId = "com.google.android.youtube:id/watch_player",
+            children = listOf(
+                node(id = 2, text = "30", className = "android.widget.TextView"),
+                node(id = 3, text = "0:30", className = "android.widget.TextView"),
+                node(id = 4, text = "Skip", isClickable = true)
+            )
+        )
+
+        val result = SkipButtonMatcher.analyze(root)
+        assertFalse(result.isAdPlaying)
+        assertFalse(result.isCountdownActive)
+        assertNull(result.skipTarget)
+    }
+
+    @Test
+    fun invisibleCountdownNodeOutsidePlayerDoesNotTriggerAdPlaying() {
+        val root = node(
+            id = 1,
+            children = listOf(
+                node(
+                    id = 2,
+                    contentDescription = "Skip in 5",
+                    isVisibleToUser = false
+                )
+            )
+        )
+
+        val result = SkipButtonMatcher.analyze(root)
+        assertFalse(result.isAdPlaying)
+        assertFalse(result.isCountdownActive)
+        assertNull(result.skipTarget)
+    }
+
+    @Test
+    fun recognizesContainedWrapperToNestedSkipChildWithDistinctNonNullIds() {
+        val wrapperBounds = NodeBounds(760, 480, 1040, 560)
+        val nestedBounds = NodeBounds(795, 495, 1005, 545)
+        val distinctBounds = NodeBounds(680, 620, 940, 700)
+
+        val wrapperId = SkipTargetIdentity("skip_ad_button_container", wrapperBounds)
+        val nestedId = SkipTargetIdentity("modern_skip_ad_text", nestedBounds)
+        val distinctId = SkipTargetIdentity("modern_skip_ad_text", distinctBounds)
+
+        assertTrue(wrapperId.matchesSameControl(nestedId))
+        assertTrue(nestedId.matchesSameControl(wrapperId))
+        assertFalse(wrapperId.matchesSameControl(distinctId))
+    }
 }

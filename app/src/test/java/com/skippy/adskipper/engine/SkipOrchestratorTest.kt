@@ -308,6 +308,18 @@ class SkipOrchestratorTest {
         orchestrator.onScan(activeState(labelOnlyTarget), autoSkipEnabled = true, muteDuringAdsEnabled = false)
         assertEquals(3, clicks)
         assertEquals(0, confirmedSkips)
+
+        // Transition to a nested clickable child with a distinct known skip ID at contained bounds also preserves exhausted budget
+        val nestedClickableChildTarget = skipTarget(
+            bounds = innerLabelBounds,
+            controlResourceId = "modern_skip_ad_text",
+            controlBounds = innerLabelBounds,
+            matchedBy = MatchReason.RESOURCE_ID
+        )
+        now += 700L
+        orchestrator.onScan(activeState(nestedClickableChildTarget), autoSkipEnabled = true, muteDuringAdsEnabled = false)
+        assertEquals(3, clicks)
+        assertEquals(0, confirmedSkips)
     }
 
     @Test

@@ -14,12 +14,15 @@ data class SkipTargetIdentity(
     val controlBounds: NodeBounds
 ) {
     fun matchesSameControl(other: SkipTargetIdentity): Boolean {
-        if (controlResourceId != null &&
-            other.controlResourceId != null &&
-            controlResourceId != other.controlResourceId
-        ) {
+        val idsCompatible = controlResourceId == null ||
+            other.controlResourceId == null ||
+            controlResourceId == other.controlResourceId ||
+            areRelatedSkipControlIds(controlResourceId, other.controlResourceId)
+
+        if (!idsCompatible) {
             return false
         }
+
         val boundsClose = abs(controlBounds.left - other.controlBounds.left) <= POSITION_JITTER_PX &&
             abs(controlBounds.top - other.controlBounds.top) <= POSITION_JITTER_PX &&
             abs(controlBounds.right - other.controlBounds.right) <= POSITION_JITTER_PX &&
@@ -33,6 +36,18 @@ data class SkipTargetIdentity(
 
     companion object {
         private const val POSITION_JITTER_PX = 24
+
+        private val KNOWN_SKIP_CONTROL_IDS = setOf(
+            "skip_ad_button",
+            "skip_ad_button_container",
+            "skip_ad_button_text",
+            "modern_skip_ad_text",
+            "skip_button"
+        )
+
+        private fun areRelatedSkipControlIds(first: String, second: String): Boolean {
+            return first in KNOWN_SKIP_CONTROL_IDS && second in KNOWN_SKIP_CONTROL_IDS
+        }
     }
 }
 
@@ -345,7 +360,7 @@ object SkipButtonMatcher {
         }
 
         // Any non-player-container wrapper bearing a countdown ID or countdown label rejects its descendants
-        // even if its resource ID and label do not qualify it as a skip candidate itself.
+        // without treating generic numeric labels or invisible nodes as global ad playback evidence.
         var nextInRejectedSkipControl = inRejectedSkipControl
         if (!nowInDialog && !isPlayerContainer) {
             val isCountdownWrapper = (shortId != null && shortId in COUNTDOWN_RESOURCE_IDS) ||
@@ -353,10 +368,6 @@ object SkipButtonMatcher {
                 isCountdownWrapperLabel(normalizedDesc)
             if (isCountdownWrapper) {
                 nextInRejectedSkipControl = true
-                context.hasCountdownText = true
-                if (currentPlayerRootId != null) {
-                    context.playerSubtreesWithAdEvidence.add(currentPlayerRootId)
-                }
             }
         }
 
