@@ -29,9 +29,9 @@ data class SkipTargetIdentity(
             abs(controlBounds.bottom - other.controlBounds.bottom) <= POSITION_JITTER_PX
         if (boundsClose) return true
 
-        // Handle wrapper-to-child transition where one node is contained within the other around the same center.
-        return controlBounds.contains(other.controlBounds.centerX, other.controlBounds.centerY) &&
-            other.controlBounds.contains(controlBounds.centerX, controlBounds.centerY)
+        // Handle wrapper-to-child transition where one control strictly contains the other.
+        return controlBounds.containsBounds(other.controlBounds) ||
+            other.controlBounds.containsBounds(controlBounds)
     }
 
     companion object {
@@ -388,7 +388,13 @@ object SkipButtonMatcher {
 
             if (looksNotReady) {
                 nextInRejectedSkipControl = true
-                if (isExplicitSkipId || currentPlayerRootId != null) {
+                val hasVisibleAdCountdown = node.isVisibleToUser && (
+                    isExplicitSkipId ||
+                        isCountdownPhrase(normalizedText) ||
+                        isCountdownPhrase(normalizedDesc) ||
+                        collectSubtreeLabels(node, visibleOnly = true).any { isCountdownPhrase(it) }
+                    )
+                if (hasVisibleAdCountdown) {
                     context.hasCountdownText = true
                     if (currentPlayerRootId != null) {
                         context.playerSubtreesWithAdEvidence.add(currentPlayerRootId)
@@ -493,13 +499,18 @@ object SkipButtonMatcher {
         return null
     }
 
-    private fun collectSubtreeLabels(node: NodeSnapshot): List<String> {
+    private fun collectSubtreeLabels(
+        node: NodeSnapshot,
+        visibleOnly: Boolean = false
+    ): List<String> {
         val result = mutableListOf<String>()
         fun walk(current: NodeSnapshot) {
-            val t = normalizeLabel(current.text)
-            if (t.isNotEmpty()) result.add(t)
-            val d = normalizeLabel(current.contentDescription)
-            if (d.isNotEmpty()) result.add(d)
+            if (!visibleOnly || current.isVisibleToUser) {
+                val t = normalizeLabel(current.text)
+                if (t.isNotEmpty()) result.add(t)
+                val d = normalizeLabel(current.contentDescription)
+                if (d.isNotEmpty()) result.add(d)
+            }
             for (child in current.children) {
                 walk(child)
             }

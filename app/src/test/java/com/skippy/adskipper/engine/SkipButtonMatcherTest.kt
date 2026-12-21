@@ -610,5 +610,43 @@ class SkipButtonMatcherTest {
         assertTrue(wrapperId.matchesSameControl(nestedId))
         assertTrue(nestedId.matchesSameControl(wrapperId))
         assertFalse(wrapperId.matchesSameControl(distinctId))
+
+        // Two 100px-wide controls offset horizontally by 40px overlap centers but neither contains the other.
+        val offsetLeft = SkipTargetIdentity("skip_ad_button", NodeBounds(800, 500, 900, 560))
+        val offsetRight = SkipTargetIdentity("modern_skip_ad_text", NodeBounds(840, 500, 940, 560))
+        assertFalse(offsetLeft.matchesSameControl(offsetRight))
+        assertFalse(offsetRight.matchesSameControl(offsetLeft))
+    }
+
+    @Test
+    fun hiddenCountdownInsideGenericSkipDoesNotAuthorizeSiblingSkipOrAdPlaying() {
+        val root = node(
+            id = 1,
+            viewId = "com.google.android.youtube:id/watch_player",
+            children = listOf(
+                node(
+                    id = 2,
+                    text = "Skip",
+                    isClickable = true,
+                    children = listOf(
+                        node(
+                            id = 3,
+                            text = "Skip in 5",
+                            isVisibleToUser = false
+                        )
+                    )
+                ),
+                node(
+                    id = 4,
+                    text = "Skip",
+                    isClickable = true
+                )
+            )
+        )
+
+        val result = SkipButtonMatcher.analyze(root)
+        assertFalse(result.isAdPlaying)
+        assertFalse(result.isCountdownActive)
+        assertNull(result.skipTarget)
     }
 }
