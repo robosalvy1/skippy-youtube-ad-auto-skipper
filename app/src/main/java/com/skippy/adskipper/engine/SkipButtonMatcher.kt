@@ -28,11 +28,16 @@ data class AdScanResult(
  */
 object SkipButtonMatcher {
 
-    private val SKIP_RESOURCE_IDS = setOf(
+    // Unambiguously YouTube ad-skip resource IDs.
+    private val EXPLICIT_SKIP_AD_RESOURCE_IDS = setOf(
         "skip_ad_button",
         "skip_ad_button_container",
         "skip_ad_button_text",
-        "modern_skip_ad_text",
+        "modern_skip_ad_text"
+    )
+
+    // Generic skip ID that requires player + ad context in the same subtree.
+    private val GENERIC_SKIP_RESOURCE_IDS = setOf(
         "skip_button"
     )
 
@@ -61,14 +66,14 @@ object SkipButtonMatcher {
         "ad_countdown_text"
     )
 
+    // Strictly video-player container IDs (excludes outer watch layouts that also wrap the feed).
     private val PLAYER_CONTAINER_IDS = setOf(
         "watch_player",
         "player_fragment_container",
         "player_view",
         "player_overlays",
         "youtube_controls_overlay",
-        "watch_while_time_bar_view",
-        "next_gen_watch_layout"
+        "watch_while_time_bar_view"
     )
 
     private val DIALOG_CONTAINER_IDS = setOf(
@@ -106,7 +111,7 @@ object SkipButtonMatcher {
         "विज्ञापन छोड़ें"
     )
 
-    // Single-word "Skip" labels (YouTube 2024+ UI) — require ad or player context.
+    // Single-word "Skip" labels (YouTube 2024+ UI) — require ad evidence in the same player subtree.
     private val SINGLE_WORD_SKIP_LABELS = setOf(
         "skip",
         "saltar",
@@ -161,44 +166,66 @@ object SkipButtonMatcher {
         }
 
         val context = TreeContext()
-        collectContext(root, inPlayer = false, inDialog = false, ancestors = ArrayList(), context = context)
+        collectContext(
+            node = root,
+            playerSubtreeRootId = null,
+            inDialog = false,
+            ancestors = ArrayList(),
+            context = context
+        )
 
-        val isAdPlaying = context.hasPlayerAdId ||
-            (context.hasPlayerContainer && context.hasAdTextSignal) ||
+        val isAdPlaying = context.hasExplicitPlayerAdId ||
+            context.playerSubtreesWithAdEvidence.isNotEmpty() ||
             context.hasCountdownText
 
         val isCountdownActive = context.hasCountdownId || context.hasCountdownText
 
-        // Priority 1: Known YouTube skip button resource IDs
-        val idTarget = context.resourceIdCandidates.firstOrNull()
-        if (idTarget != null) {
+        // Priority 1: Unambiguous YouTube skip-ad resource IDs (outside dialogs, ready)
+        val explicitIdTarget = context.explicitResourceIdCandidates.firstOrNull()
+        if (explicitIdTarget != null) {
             return AdScanResult(
-                skipTarget = idTarget,
+                skipTarget = explicitIdTarget,
                 isAdPlaying = true,
                 isCountdownActive = isCountdownActive
             )
         }
 
-        // Priority 2: Explicit "Skip ad" / "Skip ads" text or contentDescription
-        val explicitTarget = context.explicitLabelCandidates.firstOrNull()
-        if (explicitTarget != null) {
+        // Priority 2: Generic skip_button ID only inside a player subtree with ad evidence
+        val genericIdTarget = context.genericResourceIdCandidates.firstOrNull { candidate ->
+            !candidate.inDialog &&
+                candidate.playerSubtreeRootId != null &&
+                candidate.playerSubtreeRootId in context.playerSubtreesWithAdEvidence
+        }
+        if (genericIdTarget != null) {
             return AdScanResult(
-                skipTarget = explicitTarget,
+                skipTarget = genericIdTarget.target,
                 isAdPlaying = true,
                 isCountdownActive = isCountdownActive
             )
         }
 
-        // Priority 3: Single-word "Skip" when ad or player context confirms we're in an ad
-        if (isAdPlaying) {
-            val contextualTarget = context.singleWordCandidates.firstOrNull { !it.inDialog }
-            if (contextualTarget != null) {
-                return AdScanResult(
-                    skipTarget = contextualTarget.target,
-                    isAdPlaying = true,
-                    isCountdownActive = isCountdownActive
-                )
-            }
+        // Priority 3: Explicit "Skip ad" / "Skip ads" text or contentDescription (outside dialogs, ready)
+        val explicitLabelTarget = context.explicitLabelCandidates.firstOrNull()
+        if (explicitLabelTarget != null) {
+            return AdScanResult(
+                skipTarget = explicitLabelTarget,
+                isAdPlaying = true,
+                isCountdownActive = isCountdownActive
+            )
+        }
+
+        // Priority 4: Single-word "Skip" strictly inside a visible player subtree that has ad evidence
+        val contextualTarget = context.singleWordCandidates.firstOrNull { candidate ->
+            !candidate.inDialog &&
+                candidate.playerSubtreeRootId != null &&
+                candidate.playerSubtreeRootId in context.playerSubtreesWithAdEvidence
+        }
+        if (contextualTarget != null) {
+            return AdScanResult(
+                skipTarget = contextualTarget.target,
+                isAdPlaying = true,
+                isCountdownActive = isCountdownActive
+            )
         }
 
         return AdScanResult(
@@ -208,117 +235,155 @@ object SkipButtonMatcher {
         )
     }
 
-    private class ContextualCandidate(
+    private class ScopedCandidate(
         val target: SkipTarget,
+        val playerSubtreeRootId: Int?,
         val inDialog: Boolean
     )
 
     private class TreeContext {
-        var hasPlayerAdId = false
-        var hasPlayerContainer = false
-        var hasAdTextSignal = false
+        var hasExplicitPlayerAdId = false
         var hasCountdownId = false
         var hasCountdownText = false
-        val resourceIdCandidates = mutableListOf<SkipTarget>()
+        val playerSubtreesWithAdEvidence = mutableSetOf<Int>()
+        val explicitResourceIdCandidates = mutableListOf<SkipTarget>()
+        val genericResourceIdCandidates = mutableListOf<ScopedCandidate>()
         val explicitLabelCandidates = mutableListOf<SkipTarget>()
-        val singleWordCandidates = mutableListOf<ContextualCandidate>()
+        val singleWordCandidates = mutableListOf<ScopedCandidate>()
     }
 
     private fun collectContext(
         node: NodeSnapshot,
-        inPlayer: Boolean,
+        playerSubtreeRootId: Int?,
         inDialog: Boolean,
         ancestors: MutableList<NodeSnapshot>,
         context: TreeContext
     ) {
         val shortId = node.shortResourceId()
-        val nowInPlayer = inPlayer || (shortId != null && shortId in PLAYER_CONTAINER_IDS)
+        val currentPlayerRootId = playerSubtreeRootId
+            ?: if (shortId != null && shortId in PLAYER_CONTAINER_IDS && node.isVisibleToUser) {
+                node.id
+            } else {
+                null
+            }
         val nowInDialog = inDialog ||
             (shortId != null && shortId in DIALOG_CONTAINER_IDS) ||
             (node.className?.contains("Dialog", ignoreCase = true) == true)
 
-        if (shortId != null) {
-            if (shortId in PLAYER_AD_RESOURCE_IDS && node.isVisibleToUser) {
-                context.hasPlayerAdId = true
+        if (shortId != null && node.isVisibleToUser) {
+            if (shortId in PLAYER_AD_RESOURCE_IDS) {
+                context.hasExplicitPlayerAdId = true
+                if (currentPlayerRootId != null) {
+                    context.playerSubtreesWithAdEvidence.add(currentPlayerRootId)
+                }
             }
-            if (shortId in COUNTDOWN_RESOURCE_IDS && node.isVisibleToUser) {
+            if (shortId in COUNTDOWN_RESOURCE_IDS) {
                 context.hasCountdownId = true
-            }
-            if (shortId in PLAYER_CONTAINER_IDS) {
-                context.hasPlayerContainer = true
+                if (currentPlayerRootId != null) {
+                    context.playerSubtreesWithAdEvidence.add(currentPlayerRootId)
+                }
             }
         }
 
         val normalizedText = normalizeLabel(node.text)
         val normalizedDesc = normalizeLabel(node.contentDescription)
 
-        if (node.isVisibleToUser) {
-            if (matchesAdContextPhrase(normalizedText) || matchesAdContextPhrase(normalizedDesc)) {
-                context.hasAdTextSignal = true
+        if (node.isVisibleToUser && !nowInDialog) {
+            val hasAdPhrase = matchesAdContextPhrase(normalizedText) || matchesAdContextPhrase(normalizedDesc)
+            if (hasAdPhrase && currentPlayerRootId != null) {
+                context.playerSubtreesWithAdEvidence.add(currentPlayerRootId)
             }
             if (isCountdownPhrase(normalizedText) || isCountdownPhrase(normalizedDesc)) {
                 context.hasCountdownText = true
+                if (currentPlayerRootId != null) {
+                    context.playerSubtreesWithAdEvidence.add(currentPlayerRootId)
+                }
             }
         }
 
-        // Check Priority 1: Resource ID match
-        if (shortId != null && shortId in SKIP_RESOURCE_IDS) {
-            val combinedLabels = collectSubtreeLabels(node)
-            val looksLikeCountdown = combinedLabels.any { isCountdownOrNotReady(it) }
-            if (looksLikeCountdown) {
-                context.hasCountdownText = true
+        // Evaluate readiness uniformly BEFORE any candidate matching path
+        val isExplicitSkipId = shortId != null && shortId in EXPLICIT_SKIP_AD_RESOURCE_IDS
+        val isGenericSkipId = shortId != null && shortId in GENERIC_SKIP_RESOURCE_IDS
+        val isExplicitSkipLabel = (normalizedText in EXPLICIT_SKIP_AD_LABELS) ||
+            (normalizedDesc in EXPLICIT_SKIP_AD_LABELS)
+        val isSingleWordSkipLabel = (normalizedText in SINGLE_WORD_SKIP_LABELS) ||
+            (normalizedDesc in SINGLE_WORD_SKIP_LABELS)
+
+        val isPotentialCandidate = isExplicitSkipId || isGenericSkipId || isExplicitSkipLabel || isSingleWordSkipLabel
+        if (isPotentialCandidate && !nowInDialog) {
+            val subtreeLabels = collectSubtreeLabels(node)
+            val looksNotReady = isCountdownOrNotReady(normalizedText) ||
+                isCountdownOrNotReady(normalizedDesc) ||
+                subtreeLabels.any { isCountdownOrNotReady(it) }
+
+            if (looksNotReady) {
+                if (isExplicitSkipId || currentPlayerRootId != null) {
+                    context.hasCountdownText = true
+                    if (currentPlayerRootId != null) {
+                        context.playerSubtreesWithAdEvidence.add(currentPlayerRootId)
+                    }
+                }
             } else if (node.isVisibleToUser && node.isEnabled && node.bounds.isNonEmpty) {
                 val clickableId = findClickableNodeId(node, ancestors)
-                context.resourceIdCandidates.add(
-                    SkipTarget(
-                        nodeId = node.id,
-                        clickableNodeId = clickableId,
-                        bounds = node.bounds,
-                        matchedBy = MatchReason.RESOURCE_ID
-                    )
-                )
-            }
-        }
-
-        // Check Priority 2 & 3: Text / ContentDescription match
-        if (node.isVisibleToUser && node.isEnabled && node.bounds.isNonEmpty) {
-            val isExplicitSkip =
-                (normalizedText in EXPLICIT_SKIP_AD_LABELS) ||
-                    (normalizedDesc in EXPLICIT_SKIP_AD_LABELS)
-
-            if (isExplicitSkip && !nowInDialog) {
-                context.explicitLabelCandidates.add(
-                    SkipTarget(
-                        nodeId = node.id,
-                        clickableNodeId = findClickableNodeId(node, ancestors),
-                        bounds = node.bounds,
-                        matchedBy = MatchReason.EXPLICIT_SKIP_AD_LABEL
-                    )
-                )
-            } else {
-                val isSingleWordSkip =
-                    (normalizedText in SINGLE_WORD_SKIP_LABELS) ||
-                        (normalizedDesc in SINGLE_WORD_SKIP_LABELS)
-
-                if (isSingleWordSkip) {
-                    context.singleWordCandidates.add(
-                        ContextualCandidate(
-                            target = SkipTarget(
+                when {
+                    isExplicitSkipId -> {
+                        context.explicitResourceIdCandidates.add(
+                            SkipTarget(
                                 nodeId = node.id,
-                                clickableNodeId = findClickableNodeId(node, ancestors),
+                                clickableNodeId = clickableId,
                                 bounds = node.bounds,
-                                matchedBy = MatchReason.CONTEXTUAL_SKIP_LABEL
-                            ),
-                            inDialog = nowInDialog
+                                matchedBy = MatchReason.RESOURCE_ID
+                            )
                         )
-                    )
+                    }
+
+                    isGenericSkipId -> {
+                        context.genericResourceIdCandidates.add(
+                            ScopedCandidate(
+                                target = SkipTarget(
+                                    nodeId = node.id,
+                                    clickableNodeId = clickableId,
+                                    bounds = node.bounds,
+                                    matchedBy = MatchReason.RESOURCE_ID
+                                ),
+                                playerSubtreeRootId = currentPlayerRootId,
+                                inDialog = nowInDialog
+                            )
+                        )
+                    }
+
+                    isExplicitSkipLabel -> {
+                        context.explicitLabelCandidates.add(
+                            SkipTarget(
+                                nodeId = node.id,
+                                clickableNodeId = clickableId,
+                                bounds = node.bounds,
+                                matchedBy = MatchReason.EXPLICIT_SKIP_AD_LABEL
+                            )
+                        )
+                    }
+
+                    isSingleWordSkipLabel -> {
+                        context.singleWordCandidates.add(
+                            ScopedCandidate(
+                                target = SkipTarget(
+                                    nodeId = node.id,
+                                    clickableNodeId = clickableId,
+                                    bounds = node.bounds,
+                                    matchedBy = MatchReason.CONTEXTUAL_SKIP_LABEL
+                                ),
+                                playerSubtreeRootId = currentPlayerRootId,
+                                inDialog = nowInDialog
+                            )
+                        )
+                    }
                 }
             }
         }
 
         ancestors.add(node)
         for (child in node.children) {
-            collectContext(child, nowInPlayer, nowInDialog, ancestors, context)
+            collectContext(child, currentPlayerRootId, nowInDialog, ancestors, context)
         }
         ancestors.removeAt(ancestors.lastIndex)
     }

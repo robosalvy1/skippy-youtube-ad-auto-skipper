@@ -11,162 +11,293 @@ import android.os.SystemClock
 import android.util.SparseArray
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.skippy.adskipper.data.SkippyPreferences
 import com.skippy.adskipper.engine.NodeBounds
 import com.skippy.adskipper.engine.NodeSnapshot
 import com.skippy.adskipper.engine.SkipButtonMatcher
-import com.skippy.adskipper.engine.SkipTarget
+import com.skippy.adskipper.engine.SkipOrchestrator
+import com.skippy.adskipper.engine.WindowScanState
 
 class YouTubeAdSkipAccessibilityService : AccessibilityService() {
 
     private lateinit var preferences: SkippyPreferences
     private lateinit var adMuteController: AdMuteController
+    private lateinit var orchestrator: SkipOrchestrator
+
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var currentNodeRegistry: SparseArray<AccessibilityNodeInfo>? = null
+    private var lastEventScanMs = 0L
 
-    private var lastClickActionMs = 0L
-    private var lastCountedSkipMs = 0L
-    private var lastScanMs = 0L
-    private var countdownPollDeadlineMs = 0L
-    private var isCountdownPollScheduled = false
-
-    private val countdownPollRunnable = Runnable {
-        isCountdownPollScheduled = false
-        val now = SystemClock.elapsedRealtime()
-        if (now > countdownPollDeadlineMs) return@Runnable
-        if (!preferences.isAutoSkipEnabled) {
-            adMuteController.restoreImmediately()
-            return@Runnable
-        }
-        scanActiveWindow(allowGestureRetry = true)
+    private val pollRunnable = Runnable {
+        scanWindows()
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         preferences = SkippyPreferences(this)
         adMuteController = AdMuteController(this)
+        orchestrator = SkipOrchestrator(
+            clock = { SystemClock.elapsedRealtime() },
+            audioController = adMuteController,
+            performAccessibilityClick = { nodeId ->
+                val node = currentNodeRegistry?.get(nodeId)
+                node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+            },
+            canDispatchGestureNow = { bounds ->
+                revalidateActiveYouTubeWindowForGesture(bounds)
+            },
+            dispatchTapGesture = { bounds, onResult ->
+                dispatchTapGesture(bounds, onResult)
+            },
+            onSkipConfirmed = {
+                preferences.recordAdSkipped()
+            },
+            schedulePoll = { delayMs ->
+                mainHandler.removeCallbacks(pollRunnable)
+                mainHandler.postDelayed(pollRunnable, delayMs.coerceAtLeast(MIN_POLL_DELAY_MS))
+            },
+            cancelPoll = {
+                mainHandler.removeCallbacks(pollRunnable)
+            }
+        )
         isRunning = true
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null) return
+        if (event == null || !::orchestrator.isInitialized) return
         val pkg = event.packageName?.toString()
         if (pkg != YOUTUBE_PACKAGE) {
-            stopCountdownPolling()
-            adMuteController.restoreImmediately()
+            orchestrator.resetAndRestore()
             return
         }
 
         if (!preferences.isAutoSkipEnabled) {
-            stopCountdownPolling()
-            adMuteController.restoreImmediately()
+            orchestrator.resetAndRestore()
             return
         }
 
         val now = SystemClock.elapsedRealtime()
-        if (now - lastScanMs < MIN_SCAN_INTERVAL_MS) {
+        if (now - lastEventScanMs < MIN_EVENT_SCAN_INTERVAL_MS) {
             return
         }
-        lastScanMs = now
+        lastEventScanMs = now
 
-        scanActiveWindow(allowGestureRetry = false)
+        scanWindows()
     }
 
     override fun onInterrupt() {
-        stopCountdownPolling()
-        if (::adMuteController.isInitialized) {
-            adMuteController.restoreImmediately()
+        if (::orchestrator.isInitialized) {
+            orchestrator.resetAndRestore()
         }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         isRunning = false
-        stopCountdownPolling()
-        if (::adMuteController.isInitialized) {
-            adMuteController.restoreImmediately()
+        if (::orchestrator.isInitialized) {
+            orchestrator.resetAndRestore()
         }
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         isRunning = false
-        stopCountdownPolling()
-        if (::adMuteController.isInitialized) {
-            adMuteController.restoreImmediately()
+        if (::orchestrator.isInitialized) {
+            orchestrator.resetAndRestore()
         }
         super.onDestroy()
     }
 
-    private fun scanActiveWindow(allowGestureRetry: Boolean) {
-        val root = findYouTubeRootNode()
-        if (root == null) {
-            stopCountdownPolling()
-            adMuteController.restoreImmediately()
+    private fun scanWindows() {
+        if (!::orchestrator.isInitialized) return
+        if (!preferences.isAutoSkipEnabled) {
+            orchestrator.resetAndRestore()
+            return
+        }
+
+        val context = acquireYouTubeWindowContext()
+        if (context == null) {
+            orchestrator.onScan(
+                state = WindowScanState(
+                    isYouTubePresent = false,
+                    isYouTubeActiveWindow = false,
+                    activeWindowBounds = null,
+                    isTargetOccluded = false,
+                    scanResult = SkipButtonMatcher.analyze(null)
+                ),
+                autoSkipEnabled = preferences.isAutoSkipEnabled,
+                muteDuringAdsEnabled = preferences.isMuteDuringAdsEnabled
+            )
             return
         }
 
         val nodeRegistry = SparseArray<AccessibilityNodeInfo>()
+        currentNodeRegistry = nodeRegistry
         try {
             var nextId = 1
-            val snapshot = buildSnapshot(root, nodeRegistry) { nextId++ }
+            val snapshot = buildSnapshot(context.rootNode, nodeRegistry) { nextId++ }
             val result = SkipButtonMatcher.analyze(snapshot)
-
-            adMuteController.onAdStateChanged(
-                isAdPlaying = result.isAdPlaying,
-                featureEnabled = preferences.isMuteDuringAdsEnabled
-            )
-
-            val target = result.skipTarget
-            if (target != null) {
-                attemptSkip(target, nodeRegistry, preferGesture = allowGestureRetry)
-                return
-            }
-
-            if (result.isCountdownActive || result.isAdPlaying) {
-                scheduleCountdownPoll()
+            val targetBounds = result.skipTarget?.bounds
+            val occluded = if (targetBounds != null && context.isActiveWindow) {
+                context.higherWindowBounds.any { overlay ->
+                    overlay.contains(targetBounds.centerX, targetBounds.centerY)
+                }
             } else {
-                stopCountdownPolling()
+                false
             }
+
+            orchestrator.onScan(
+                state = WindowScanState(
+                    isYouTubePresent = true,
+                    isYouTubeActiveWindow = context.isActiveWindow,
+                    activeWindowBounds = context.activeWindowBounds,
+                    isTargetOccluded = occluded,
+                    scanResult = result
+                ),
+                autoSkipEnabled = preferences.isAutoSkipEnabled,
+                muteDuringAdsEnabled = preferences.isMuteDuringAdsEnabled
+            )
         } finally {
-            recycleNodes(nodeRegistry, root)
+            currentNodeRegistry = null
+            recycleNodes(nodeRegistry, context.rootNode)
         }
     }
 
-    private fun attemptSkip(
-        target: SkipTarget,
-        nodeRegistry: SparseArray<AccessibilityNodeInfo>,
-        preferGesture: Boolean
-    ) {
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastClickActionMs < CLICK_COOLDOWN_MS) {
-            return
-        }
-        lastClickActionMs = now
+    private data class YouTubeWindowContext(
+        val rootNode: AccessibilityNodeInfo,
+        val isActiveWindow: Boolean,
+        val activeWindowBounds: NodeBounds?,
+        val higherWindowBounds: List<NodeBounds>
+    )
 
-        var clicked = false
-        if (!preferGesture) {
-            val clickableId = target.clickableNodeId
-            if (clickableId != null) {
-                val node = nodeRegistry.get(clickableId)
-                if (node != null) {
-                    clicked = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    @Suppress("DEPRECATION")
+    private fun acquireYouTubeWindowContext(): YouTubeWindowContext? {
+        val activeRoot = rootInActiveWindow
+        val interactiveWindows = windows.orEmpty()
+        try {
+            if (activeRoot != null && activeRoot.packageName?.toString() == YOUTUBE_PACKAGE) {
+                val activeWindowId = activeRoot.windowId
+                var activeLayer = Int.MIN_VALUE
+                var activeBounds: NodeBounds? = null
+
+                for (window in interactiveWindows) {
+                    if (window.id == activeWindowId) {
+                        activeLayer = window.layer
+                        activeBounds = windowBoundsOf(window)
+                        break
+                    }
+                }
+                if (activeBounds == null) {
+                    val rect = Rect()
+                    activeRoot.getBoundsInScreen(rect)
+                    activeBounds = NodeBounds(rect.left, rect.top, rect.right, rect.bottom)
+                }
+
+                val higherBounds = mutableListOf<NodeBounds>()
+                if (activeLayer != Int.MIN_VALUE) {
+                    for (window in interactiveWindows) {
+                        if (window.id != activeWindowId && window.layer > activeLayer) {
+                            val b = windowBoundsOf(window)
+                            if (b.isNonEmpty) higherBounds.add(b)
+                        }
+                    }
+                }
+
+                return YouTubeWindowContext(
+                    rootNode = activeRoot,
+                    isActiveWindow = true,
+                    activeWindowBounds = activeBounds,
+                    higherWindowBounds = higherBounds
+                )
+            }
+
+            if (activeRoot != null) {
+                runCatching { activeRoot.recycle() }
+            }
+
+            // Non-active interactive YouTube window (e.g. split-screen/PiP): ACTION_CLICK only, never gesture.
+            for (window in interactiveWindows) {
+                val windowRoot = window.root ?: continue
+                if (windowRoot.packageName?.toString() == YOUTUBE_PACKAGE) {
+                    return YouTubeWindowContext(
+                        rootNode = windowRoot,
+                        isActiveWindow = false,
+                        activeWindowBounds = null,
+                        higherWindowBounds = emptyList()
+                    )
+                }
+                runCatching { windowRoot.recycle() }
+            }
+            return null
+        } finally {
+            for (window in interactiveWindows) {
+                runCatching { window.recycle() }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun revalidateActiveYouTubeWindowForGesture(targetBounds: NodeBounds): Boolean {
+        if (!targetBounds.isNonEmpty) return false
+        val activeRoot = rootInActiveWindow ?: return false
+        val interactiveWindows = windows.orEmpty()
+        try {
+            if (activeRoot.packageName?.toString() != YOUTUBE_PACKAGE) {
+                return false
+            }
+
+            val activeWindowId = activeRoot.windowId
+            var activeLayer = Int.MIN_VALUE
+            var activeBounds: NodeBounds? = null
+
+            for (window in interactiveWindows) {
+                if (window.id == activeWindowId) {
+                    activeLayer = window.layer
+                    activeBounds = windowBoundsOf(window)
+                    break
                 }
             }
-        }
+            if (activeBounds == null) {
+                val rect = Rect()
+                activeRoot.getBoundsInScreen(rect)
+                activeBounds = NodeBounds(rect.left, rect.top, rect.right, rect.bottom)
+            }
 
-        if (!clicked) {
-            clicked = dispatchTapGesture(target.bounds)
-        } else {
-            // Schedule a quick verification poll in case YouTube's Litho layer swallowed ACTION_CLICK.
-            scheduleCountdownPoll(durationMs = VERIFY_AFTER_CLICK_WINDOW_MS)
-        }
+            if (!activeBounds.contains(targetBounds.centerX, targetBounds.centerY) ||
+                !activeBounds.containsBounds(targetBounds)
+            ) {
+                return false
+            }
 
-        if (clicked && now - lastCountedSkipMs >= STAT_DEDUPE_WINDOW_MS) {
-            lastCountedSkipMs = now
-            preferences.recordAdSkipped()
+            if (activeLayer != Int.MIN_VALUE) {
+                for (window in interactiveWindows) {
+                    if (window.id != activeWindowId && window.layer > activeLayer) {
+                        if (windowBoundsOf(window).contains(targetBounds.centerX, targetBounds.centerY)) {
+                            return false
+                        }
+                    }
+                }
+            }
+
+            return true
+        } finally {
+            runCatching { activeRoot.recycle() }
+            for (window in interactiveWindows) {
+                runCatching { window.recycle() }
+            }
         }
     }
 
-    private fun dispatchTapGesture(bounds: NodeBounds): Boolean {
+    private fun windowBoundsOf(window: AccessibilityWindowInfo): NodeBounds {
+        val rect = Rect()
+        window.getBoundsInScreen(rect)
+        return NodeBounds(rect.left, rect.top, rect.right, rect.bottom)
+    }
+
+    private fun dispatchTapGesture(
+        bounds: NodeBounds,
+        onResult: (completed: Boolean) -> Unit
+    ): Boolean {
         if (!bounds.isNonEmpty) return false
         val x = bounds.centerX.coerceAtLeast(1f)
         val y = bounds.centerY.coerceAtLeast(1f)
@@ -179,24 +310,17 @@ class YouTubeAdSkipAccessibilityService : AccessibilityService() {
             .addStroke(stroke)
             .build()
 
-        return dispatchGesture(gesture, null, null)
-    }
+        val callback = object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                onResult(true)
+            }
 
-    private fun scheduleCountdownPoll(durationMs: Long = COUNTDOWN_POLL_MAX_DURATION_MS) {
-        val now = SystemClock.elapsedRealtime()
-        countdownPollDeadlineMs = maxOf(countdownPollDeadlineMs, now + durationMs)
-        if (!isCountdownPollScheduled) {
-            isCountdownPollScheduled = true
-            mainHandler.postDelayed(countdownPollRunnable, COUNTDOWN_POLL_INTERVAL_MS)
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                onResult(false)
+            }
         }
-    }
 
-    private fun stopCountdownPolling() {
-        countdownPollDeadlineMs = 0L
-        if (isCountdownPollScheduled) {
-            mainHandler.removeCallbacks(countdownPollRunnable)
-            isCountdownPollScheduled = false
-        }
+        return dispatchGesture(gesture, callback, mainHandler)
     }
 
     private fun buildSnapshot(
@@ -242,27 +366,6 @@ class YouTubeAdSkipAccessibilityService : AccessibilityService() {
     }
 
     @Suppress("DEPRECATION")
-    private fun findYouTubeRootNode(): AccessibilityNodeInfo? {
-        val activeRoot = rootInActiveWindow
-        if (activeRoot != null) {
-            if (activeRoot.packageName?.toString() == YOUTUBE_PACKAGE) {
-                return activeRoot
-            }
-            runCatching { activeRoot.recycle() }
-        }
-
-        val interactiveWindows = windows ?: return null
-        for (window in interactiveWindows) {
-            val windowRoot = window.root ?: continue
-            if (windowRoot.packageName?.toString() == YOUTUBE_PACKAGE) {
-                return windowRoot
-            }
-            runCatching { windowRoot.recycle() }
-        }
-        return null
-    }
-
-    @Suppress("DEPRECATION")
     private fun recycleNodes(
         registry: SparseArray<AccessibilityNodeInfo>,
         root: AccessibilityNodeInfo
@@ -284,12 +387,8 @@ class YouTubeAdSkipAccessibilityService : AccessibilityService() {
         var isRunning: Boolean = false
             private set
 
-        private const val MIN_SCAN_INTERVAL_MS = 120L
-        private const val CLICK_COOLDOWN_MS = 650L
-        private const val STAT_DEDUPE_WINDOW_MS = 2500L
-        private const val COUNTDOWN_POLL_INTERVAL_MS = 350L
-        private const val COUNTDOWN_POLL_MAX_DURATION_MS = 12_000L
-        private const val VERIFY_AFTER_CLICK_WINDOW_MS = 1_200L
+        private const val MIN_EVENT_SCAN_INTERVAL_MS = 120L
+        private const val MIN_POLL_DELAY_MS = 50L
         private const val TAP_DURATION_MS = 45L
         private const val MAX_TREE_DEPTH = 32
     }

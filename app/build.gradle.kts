@@ -3,6 +3,24 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val releaseKeystorePath = System.getenv("SKIPPY_KEYSTORE_PATH")
+val releaseKeystorePassword = System.getenv("SKIPPY_KEYSTORE_PASSWORD")
+val releaseKeyAlias = System.getenv("SKIPPY_KEY_ALIAS")
+val releaseKeyPassword = System.getenv("SKIPPY_KEY_PASSWORD")
+val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
+    !releaseKeystorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
+val requireReleaseSigning =
+    (project.findProperty("requireReleaseSigning")?.toString()?.toBoolean() == true)
+
+if (requireReleaseSigning && !hasReleaseSigning) {
+    throw GradleException(
+        "Release signing is required (-PrequireReleaseSigning=true), " +
+            "but SKIPPY_KEYSTORE_PATH/PASSWORD/ALIAS/KEY_PASSWORD env vars are not set."
+    )
+}
+
 android {
     namespace = "com.skippy.adskipper"
     compileSdk = 35
@@ -17,6 +35,20 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -25,8 +57,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Sign with debug key if no release keystore is configured so a directly installable APK can still be built
-            signingConfig = signingConfigs.getByName("debug")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

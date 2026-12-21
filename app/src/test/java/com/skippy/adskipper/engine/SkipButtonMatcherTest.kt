@@ -364,4 +364,101 @@ class SkipButtonMatcherTest {
         assertFalse(result.isAdPlaying)
         assertFalse(result.isCountdownActive)
     }
+
+    @Test
+    fun rejectsConflictingCountdownTextAndSkipAdContentDescription() {
+        val root = node(
+            id = 1,
+            viewId = "com.google.android.youtube:id/watch_player",
+            children = listOf(
+                node(
+                    id = 2,
+                    viewId = "com.google.android.youtube:id/skip_ad_button",
+                    text = "Skip in 3",
+                    contentDescription = "Skip ad",
+                    isClickable = true
+                )
+            )
+        )
+
+        val result = SkipButtonMatcher.analyze(root)
+        assertNull(result.skipTarget)
+        assertTrue(result.isAdPlaying)
+        assertTrue(result.isCountdownActive)
+    }
+
+    @Test
+    fun rejectsUnrelatedSkipWhenSponsoredCardIsBesideMiniPlayer() {
+        val root = node(
+            id = 1,
+            viewId = "com.google.android.youtube:id/root",
+            children = listOf(
+                node(
+                    id = 2,
+                    viewId = "com.google.android.youtube:id/watch_player",
+                    children = listOf(
+                        node(id = 3, text = "Now playing music video")
+                    )
+                ),
+                node(
+                    id = 4,
+                    viewId = "com.google.android.youtube:id/feed_card",
+                    children = listOf(
+                        node(id = 5, text = "Sponsored"),
+                        node(id = 6, text = "Skip", isClickable = true)
+                    )
+                )
+            )
+        )
+
+        val result = SkipButtonMatcher.analyze(root)
+        assertNull(result.skipTarget)
+        assertFalse(result.isAdPlaying)
+    }
+
+    @Test
+    fun rejectsGenericSkipButtonOutsidePlayerAdSubtree() {
+        val root = node(
+            id = 1,
+            viewId = "com.google.android.youtube:id/onboarding_container",
+            children = listOf(
+                node(
+                    id = 2,
+                    viewId = "com.google.android.youtube:id/skip_button",
+                    text = "Skip",
+                    isClickable = true
+                )
+            )
+        )
+
+        val result = SkipButtonMatcher.analyze(root)
+        assertNull(result.skipTarget)
+        assertFalse(result.isAdPlaying)
+    }
+
+    @Test
+    fun acceptsGenericSkipButtonInsidePlayerSubtreeWithAdEvidence() {
+        val root = node(
+            id = 1,
+            viewId = "com.google.android.youtube:id/watch_player",
+            children = listOf(
+                node(
+                    id = 2,
+                    text = "Sponsored",
+                    className = "android.widget.TextView"
+                ),
+                node(
+                    id = 3,
+                    viewId = "com.google.android.youtube:id/skip_button",
+                    text = "Skip",
+                    isClickable = true
+                )
+            )
+        )
+
+        val result = SkipButtonMatcher.analyze(root)
+        assertNotNull(result.skipTarget)
+        assertTrue(result.isAdPlaying)
+        assertEquals(3, result.skipTarget?.clickableNodeId)
+    }
 }

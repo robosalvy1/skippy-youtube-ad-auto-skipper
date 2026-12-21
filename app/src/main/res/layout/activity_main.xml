@@ -195,8 +195,10 @@
                         android:orientation="vertical">
 
                         <TextView
+                            android:id="@+id/txtAutoSkipTitle"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
+                            android:labelFor="@id/switchAutoSkip"
                             android:text="@string/toggle_auto_skip_title"
                             android:textColor="@color/text_primary"
                             android:textSize="16sp"
@@ -246,8 +248,10 @@
                         android:orientation="vertical">
 
                         <TextView
+                            android:id="@+id/txtMuteAdsTitle"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
+                            android:labelFor="@id/switchMuteAds"
                             android:text="@string/toggle_mute_ads_title"
                             android:textColor="@color/text_primary"
                             android:textSize="16sp"

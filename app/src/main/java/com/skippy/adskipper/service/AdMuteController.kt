@@ -4,12 +4,13 @@ import android.content.Context
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import com.skippy.adskipper.engine.AdAudioController
 
 /**
  * Safely mutes STREAM_MUSIC during YouTube ads when enabled, and guarantees
  * restoration of audio when the ad ends or when the service stops.
  */
-class AdMuteController(context: Context) {
+class AdMuteController(context: Context) : AdAudioController {
 
     private val audioManager =
         context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -18,7 +19,10 @@ class AdMuteController(context: Context) {
     private var mutedBySkippy = false
     private var pendingUnmuteRunnable: Runnable? = null
 
-    fun onAdStateChanged(isAdPlaying: Boolean, featureEnabled: Boolean) {
+    override val isMuted: Boolean
+        get() = mutedBySkippy
+
+    override fun onAdStateChanged(isAdPlaying: Boolean, featureEnabled: Boolean) {
         if (!featureEnabled) {
             restoreImmediately()
             return
@@ -32,7 +36,7 @@ class AdMuteController(context: Context) {
         }
     }
 
-    fun restoreImmediately() {
+    override fun restoreImmediately() {
         cancelPendingUnmute()
         if (mutedBySkippy) {
             runCatching {

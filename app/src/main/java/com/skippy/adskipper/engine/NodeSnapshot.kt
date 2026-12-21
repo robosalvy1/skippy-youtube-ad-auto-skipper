@@ -11,6 +11,19 @@ data class NodeBounds(
     val centerX: Float get() = (left + right) / 2f
     val centerY: Float get() = (top + bottom) / 2f
     val isNonEmpty: Boolean get() = width > 0 && height > 0
+
+    fun contains(x: Float, y: Float): Boolean {
+        if (!isNonEmpty) return false
+        return x >= left && x <= right && y >= top && y <= bottom
+    }
+
+    fun containsBounds(inner: NodeBounds): Boolean {
+        if (!isNonEmpty || !inner.isNonEmpty) return false
+        return inner.left >= left &&
+            inner.top >= top &&
+            inner.right <= right &&
+            inner.bottom <= bottom
+    }
 }
 
 data class NodeSnapshot(
