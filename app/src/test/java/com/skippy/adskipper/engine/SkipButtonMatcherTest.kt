@@ -485,4 +485,78 @@ class SkipButtonMatcherTest {
         assertTrue(result.isAdPlaying)
         assertTrue(result.isCountdownActive)
     }
+
+    @Test
+    fun propagatesCountdownRejectionFromUnknownIdClickableWrapperToSkipAdChild() {
+        val root = node(
+            id = 1,
+            viewId = "com.google.android.youtube:id/watch_player",
+            children = listOf(
+                node(
+                    id = 2,
+                    viewId = null,
+                    contentDescription = "Skip in 5",
+                    isClickable = true,
+                    children = listOf(
+                        node(
+                            id = 3,
+                            text = "Skip ad",
+                            isClickable = false
+                        )
+                    )
+                )
+            )
+        )
+
+        val result = SkipButtonMatcher.analyze(root)
+        assertNull(result.skipTarget)
+        assertTrue(result.isAdPlaying)
+        assertTrue(result.isCountdownActive)
+    }
+
+    @Test
+    fun derivesSameTargetIdentityAcrossWrapperToLabelTransition() {
+        val wrapperBounds = NodeBounds(760, 480, 1040, 560)
+        val labelBounds = NodeBounds(790, 495, 1010, 545)
+
+        val scanWithWrapperId = node(
+            id = 1,
+            viewId = "com.google.android.youtube:id/watch_player",
+            children = listOf(
+                node(
+                    id = 2,
+                    viewId = "com.google.android.youtube:id/skip_ad_button_container",
+                    isClickable = true,
+                    bounds = wrapperBounds,
+                    children = listOf(
+                        node(id = 3, text = "Skip ad", isClickable = false, bounds = labelBounds)
+                    )
+                )
+            )
+        )
+
+        val scanWithOnlyLabelMatch = node(
+            id = 1,
+            viewId = "com.google.android.youtube:id/watch_player",
+            children = listOf(
+                node(
+                    id = 2,
+                    viewId = null,
+                    isClickable = true,
+                    bounds = wrapperBounds,
+                    children = listOf(
+                        node(id = 3, text = "Skip ad", isClickable = false, bounds = labelBounds)
+                    )
+                )
+            )
+        )
+
+        val first = SkipButtonMatcher.analyze(scanWithWrapperId).skipTarget
+        val second = SkipButtonMatcher.analyze(scanWithOnlyLabelMatch).skipTarget
+        assertNotNull(first)
+        assertNotNull(second)
+        assertEquals(MatchReason.RESOURCE_ID, first?.matchedBy)
+        assertEquals(MatchReason.EXPLICIT_SKIP_AD_LABEL, second?.matchedBy)
+        assertTrue(first!!.identity.matchesSameControl(second!!.identity))
+    }
 }

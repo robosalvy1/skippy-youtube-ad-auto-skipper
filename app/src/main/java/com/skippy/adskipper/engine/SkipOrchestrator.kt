@@ -37,8 +37,7 @@ class SkipOrchestrator(
         var attempts: Int,
         var triedGesture: Boolean,
         var gestureInFlight: Boolean,
-        var gestureCancelled: Boolean,
-        var targetDisappearedWhileInFlight: Boolean
+        var gestureCancelled: Boolean
     )
 
     private var pendingAttempt: PendingSkipAttempt? = null
@@ -67,25 +66,21 @@ class SkipOrchestrator(
             audioController.restoreImmediately()
         }
 
-        // Handle completion/replacement of any prior pending attempt.
+        // While a gesture is in flight, defer all confirmation/replacement decisions until
+        // a fresh scan runs AFTER the gesture callback settles.
         val currentAttempt = pendingAttempt
+        if (currentAttempt != null && currentAttempt.gestureInFlight) {
+            schedulePoll(VERIFY_AFTER_GESTURE_DELAY_MS)
+            return
+        }
+
         if (currentAttempt != null) {
             if (target == null) {
-                if (currentAttempt.gestureInFlight) {
-                    // Defer confirmation until the gesture callback reports completed vs cancelled.
-                    currentAttempt.targetDisappearedWhileInFlight = true
-                } else {
-                    if (!currentAttempt.gestureCancelled) {
-                        onSkipConfirmed()
-                    }
-                    pendingAttempt = null
+                if (!currentAttempt.gestureCancelled) {
+                    onSkipConfirmed()
                 }
+                pendingAttempt = null
             } else if (!currentAttempt.identity.matchesSameControl(target.identity)) {
-                if (currentAttempt.gestureInFlight) {
-                    currentAttempt.targetDisappearedWhileInFlight = true
-                    schedulePoll(VERIFY_AFTER_GESTURE_DELAY_MS)
-                    return
-                }
                 if (!currentAttempt.gestureCancelled) {
                     onSkipConfirmed()
                 }
@@ -98,9 +93,8 @@ class SkipOrchestrator(
             return
         }
 
-        // No skip target currently visible: keep polling while ad/countdown is active, gesture is in flight, or audio is muted.
-        val hasInFlightGesture = pendingAttempt?.gestureInFlight == true
-        if (hasInFlightGesture || scanResult.isCountdownActive || scanResult.isAdPlaying || audioController.isMuted) {
+        // No skip target currently visible: keep polling while ad/countdown is active or audio is muted.
+        if (scanResult.isCountdownActive || scanResult.isAdPlaying || audioController.isMuted) {
             schedulePoll(COUNTDOWN_POLL_INTERVAL_MS)
         } else {
             cancelPoll()
@@ -121,12 +115,6 @@ class SkipOrchestrator(
         val attempt = pendingAttempt
         if (attempt == null) {
             startNewSkipAttempt(state, target, now)
-            return
-        }
-
-        // Wait for any in-flight gesture callback to settle before retrying.
-        if (attempt.gestureInFlight) {
-            schedulePoll(VERIFY_AFTER_GESTURE_DELAY_MS)
             return
         }
 
@@ -186,8 +174,7 @@ class SkipOrchestrator(
                 attempts = 1,
                 triedGesture = false,
                 gestureInFlight = false,
-                gestureCancelled = false,
-                targetDisappearedWhileInFlight = false
+                gestureCancelled = false
             )
             // Schedule verification strictly after cooldown so gesture retry can run if YouTube ignored ACTION_CLICK.
             schedulePoll(CLICK_COOLDOWN_MS + COOLDOWN_BUFFER_MS)
@@ -203,8 +190,7 @@ class SkipOrchestrator(
                 attempts = 0,
                 triedGesture = false,
                 gestureInFlight = false,
-                gestureCancelled = false,
-                targetDisappearedWhileInFlight = false
+                gestureCancelled = false
             )
             pendingAttempt = attempt
             if (launchGesture(windowId, target.bounds, attempt, now)) {
@@ -234,7 +220,6 @@ class SkipOrchestrator(
         attempt.triedGesture = true
         attempt.gestureInFlight = true
         attempt.gestureCancelled = false
-        attempt.targetDisappearedWhileInFlight = false
         attempt.nextActionAllowedAtMs = now + CLICK_COOLDOWN_MS
 
         val dispatched = dispatchTapGesture(bounds) { completed ->
@@ -242,18 +227,10 @@ class SkipOrchestrator(
                 attempt.gestureInFlight = false
                 if (!completed) {
                     attempt.gestureCancelled = true
-                    if (attempt.targetDisappearedWhileInFlight) {
-                        // Target disappeared on its own while gesture was cancelled: do not count.
-                        pendingAttempt = null
-                    } else {
-                        val delay = (attempt.nextActionAllowedAtMs - clock()).coerceAtLeast(RETRY_AFTER_CANCEL_DELAY_MS)
-                        schedulePoll(delay)
-                    }
+                    val delay = (attempt.nextActionAllowedAtMs - clock()).coerceAtLeast(RETRY_AFTER_CANCEL_DELAY_MS)
+                    schedulePoll(delay)
                 } else {
-                    if (attempt.targetDisappearedWhileInFlight) {
-                        pendingAttempt = null
-                        onSkipConfirmed()
-                    }
+                    // Always confirm against a fresh scan after the gesture finishes.
                     schedulePoll(VERIFY_AFTER_GESTURE_DELAY_MS)
                 }
             }

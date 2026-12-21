@@ -10,19 +10,25 @@ enum class MatchReason {
 }
 
 data class SkipTargetIdentity(
-    val resourceId: String?,
-    val normalizedLabel: String?,
-    val matchedBy: MatchReason,
-    val bounds: NodeBounds
+    val controlResourceId: String?,
+    val controlBounds: NodeBounds
 ) {
     fun matchesSameControl(other: SkipTargetIdentity): Boolean {
-        if (matchedBy != other.matchedBy) return false
-        if (resourceId != other.resourceId) return false
-        if (normalizedLabel != other.normalizedLabel) return false
-        return abs(bounds.left - other.bounds.left) <= POSITION_JITTER_PX &&
-            abs(bounds.top - other.bounds.top) <= POSITION_JITTER_PX &&
-            abs(bounds.right - other.bounds.right) <= POSITION_JITTER_PX &&
-            abs(bounds.bottom - other.bounds.bottom) <= POSITION_JITTER_PX
+        if (controlResourceId != null &&
+            other.controlResourceId != null &&
+            controlResourceId != other.controlResourceId
+        ) {
+            return false
+        }
+        val boundsClose = abs(controlBounds.left - other.controlBounds.left) <= POSITION_JITTER_PX &&
+            abs(controlBounds.top - other.controlBounds.top) <= POSITION_JITTER_PX &&
+            abs(controlBounds.right - other.controlBounds.right) <= POSITION_JITTER_PX &&
+            abs(controlBounds.bottom - other.controlBounds.bottom) <= POSITION_JITTER_PX
+        if (boundsClose) return true
+
+        // Handle wrapper-to-child transition where one node is contained within the other around the same center.
+        return controlBounds.contains(other.controlBounds.centerX, other.controlBounds.centerY) &&
+            other.controlBounds.contains(controlBounds.centerX, controlBounds.centerY)
     }
 
     companion object {
@@ -177,7 +183,18 @@ object SkipButtonMatcher {
         "seconds"
     )
 
+    private val COUNTDOWN_WRAPPER_PHRASES = listOf(
+        "skip in",
+        "can skip in",
+        "you can skip",
+        "video will play",
+        "your video will begin",
+        "after ad",
+        "after ads"
+    )
+
     private val DIGIT_REGEX = Regex("\\d")
+    private val PURE_COUNTDOWN_REGEX = Regex("^(\\d{1,2}s?|\\d:\\d{2})$")
 
     fun analyze(root: NodeSnapshot?): AdScanResult {
         if (root == null) {
@@ -285,8 +302,9 @@ object SkipButtonMatcher {
         context: TreeContext
     ) {
         val shortId = node.shortResourceId()
+        val isPlayerContainer = shortId != null && shortId in PLAYER_CONTAINER_IDS
         val currentPlayerRootId = playerSubtreeRootId
-            ?: if (shortId != null && shortId in PLAYER_CONTAINER_IDS && node.isVisibleToUser) {
+            ?: if (isPlayerContainer && node.isVisibleToUser) {
                 node.id
             } else {
                 null
@@ -326,8 +344,23 @@ object SkipButtonMatcher {
             }
         }
 
-        // Evaluate readiness uniformly BEFORE any candidate matching path, and propagate rejection to descendants.
+        // Any non-player-container wrapper bearing a countdown ID or countdown label rejects its descendants
+        // even if its resource ID and label do not qualify it as a skip candidate itself.
         var nextInRejectedSkipControl = inRejectedSkipControl
+        if (!nowInDialog && !isPlayerContainer) {
+            val isCountdownWrapper = (shortId != null && shortId in COUNTDOWN_RESOURCE_IDS) ||
+                isCountdownWrapperLabel(normalizedText) ||
+                isCountdownWrapperLabel(normalizedDesc)
+            if (isCountdownWrapper) {
+                nextInRejectedSkipControl = true
+                context.hasCountdownText = true
+                if (currentPlayerRootId != null) {
+                    context.playerSubtreesWithAdEvidence.add(currentPlayerRootId)
+                }
+            }
+        }
+
+        // Evaluate readiness uniformly BEFORE any candidate matching path, and propagate rejection to descendants.
         val isExplicitSkipId = shortId != null && shortId in EXPLICIT_SKIP_AD_RESOURCE_IDS
         val isGenericSkipId = shortId != null && shortId in GENERIC_SKIP_RESOURCE_IDS
         val isExplicitSkipLabel = (normalizedText in EXPLICIT_SKIP_AD_LABELS) ||
@@ -336,7 +369,7 @@ object SkipButtonMatcher {
             (normalizedDesc in SINGLE_WORD_SKIP_LABELS)
 
         val isPotentialCandidate = isExplicitSkipId || isGenericSkipId || isExplicitSkipLabel || isSingleWordSkipLabel
-        if (isPotentialCandidate && !nowInDialog && !inRejectedSkipControl) {
+        if (isPotentialCandidate && !nowInDialog && !nextInRejectedSkipControl) {
             val subtreeLabels = collectSubtreeLabels(node)
             val looksNotReady = isCountdownOrNotReady(normalizedText) ||
                 isCountdownOrNotReady(normalizedDesc) ||
@@ -351,8 +384,14 @@ object SkipButtonMatcher {
                     }
                 }
             } else if (node.isVisibleToUser && node.isEnabled && node.bounds.isNonEmpty) {
-                val clickableId = findClickableNodeId(node, ancestors)
-                val primaryLabel = normalizedText.ifEmpty { normalizedDesc.ifEmpty { null } }
+                val clickableNode = findClickableNode(node, ancestors)
+                val clickableId = clickableNode?.id
+                val identityNode = clickableNode ?: node
+                val identity = SkipTargetIdentity(
+                    controlResourceId = identityNode.shortResourceId(),
+                    controlBounds = identityNode.bounds
+                )
+
                 when {
                     isExplicitSkipId -> {
                         context.explicitResourceIdCandidates.add(
@@ -361,12 +400,7 @@ object SkipButtonMatcher {
                                 clickableNodeId = clickableId,
                                 bounds = node.bounds,
                                 matchedBy = MatchReason.RESOURCE_ID,
-                                identity = SkipTargetIdentity(
-                                    resourceId = shortId,
-                                    normalizedLabel = primaryLabel,
-                                    matchedBy = MatchReason.RESOURCE_ID,
-                                    bounds = node.bounds
-                                )
+                                identity = identity
                             )
                         )
                     }
@@ -379,12 +413,7 @@ object SkipButtonMatcher {
                                     clickableNodeId = clickableId,
                                     bounds = node.bounds,
                                     matchedBy = MatchReason.RESOURCE_ID,
-                                    identity = SkipTargetIdentity(
-                                        resourceId = shortId,
-                                        normalizedLabel = primaryLabel,
-                                        matchedBy = MatchReason.RESOURCE_ID,
-                                        bounds = node.bounds
-                                    )
+                                    identity = identity
                                 ),
                                 playerSubtreeRootId = currentPlayerRootId,
                                 inDialog = nowInDialog
@@ -399,12 +428,7 @@ object SkipButtonMatcher {
                                 clickableNodeId = clickableId,
                                 bounds = node.bounds,
                                 matchedBy = MatchReason.EXPLICIT_SKIP_AD_LABEL,
-                                identity = SkipTargetIdentity(
-                                    resourceId = shortId,
-                                    normalizedLabel = primaryLabel,
-                                    matchedBy = MatchReason.EXPLICIT_SKIP_AD_LABEL,
-                                    bounds = node.bounds
-                                )
+                                identity = identity
                             )
                         )
                     }
@@ -417,12 +441,7 @@ object SkipButtonMatcher {
                                     clickableNodeId = clickableId,
                                     bounds = node.bounds,
                                     matchedBy = MatchReason.CONTEXTUAL_SKIP_LABEL,
-                                    identity = SkipTargetIdentity(
-                                        resourceId = shortId,
-                                        normalizedLabel = primaryLabel,
-                                        matchedBy = MatchReason.CONTEXTUAL_SKIP_LABEL,
-                                        bounds = node.bounds
-                                    )
+                                    identity = identity
                                 ),
                                 playerSubtreeRootId = currentPlayerRootId,
                                 inDialog = nowInDialog
@@ -447,17 +466,17 @@ object SkipButtonMatcher {
         ancestors.removeAt(ancestors.lastIndex)
     }
 
-    private fun findClickableNodeId(
+    private fun findClickableNode(
         node: NodeSnapshot,
         ancestors: List<NodeSnapshot>
-    ): Int? {
-        if (node.isClickable && node.isEnabled) return node.id
+    ): NodeSnapshot? {
+        if (node.isClickable && node.isEnabled) return node
         // Walk up at most 3 ancestors (e.g. TextView -> LinearLayout -> FrameLayout button)
         val minIndex = (ancestors.size - 3).coerceAtLeast(0)
         for (i in ancestors.lastIndex downTo minIndex) {
             val ancestor = ancestors[i]
             if (ancestor.isClickable && ancestor.isEnabled) {
-                return ancestor.id
+                return ancestor
             }
         }
         return null
@@ -489,6 +508,12 @@ object SkipButtonMatcher {
             label.contains("can skip in") ||
             label.contains("video will play after ad") ||
             label.contains("your video will begin")
+    }
+
+    private fun isCountdownWrapperLabel(normalizedLabel: String): Boolean {
+        if (normalizedLabel.isEmpty()) return false
+        if (PURE_COUNTDOWN_REGEX.matches(normalizedLabel)) return true
+        return COUNTDOWN_WRAPPER_PHRASES.any { phrase -> normalizedLabel.contains(phrase) }
     }
 
     internal fun isCountdownOrNotReady(normalizedLabel: String): Boolean {
