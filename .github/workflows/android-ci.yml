@@ -112,14 +112,30 @@ jobs:
           APK_NAME="Skippy-${TAG}.apk"
           cp app/build/outputs/apk/release/app-release.apk "${APK_NAME}"
 
+          # Resolve any existing tag (lightweight or annotated) to its commit SHA before publishing.
+          EXISTING_TAG_SHA=""
+          if REF_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" 2>/dev/null); then
+            OBJ_TYPE=$(printf '%s' "${REF_JSON}" | jq -r '.object.type')
+            OBJ_SHA=$(printf '%s' "${REF_JSON}" | jq -r '.object.sha')
+            if [ "${OBJ_TYPE}" = "tag" ]; then
+              EXISTING_TAG_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${OBJ_SHA}" --jq '.object.sha')
+            else
+              EXISTING_TAG_SHA="${OBJ_SHA}"
+            fi
+          fi
+
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            EXISTING_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.sha' 2>/dev/null || true)
-            if [ "${EXISTING_SHA}" = "${GITHUB_SHA}" ]; then
+            if [ "${EXISTING_TAG_SHA}" = "${GITHUB_SHA}" ]; then
               echo "Release ${TAG} already published for commit ${GITHUB_SHA}."
               exit 0
             fi
-            echo "Release ${TAG} already exists for commit ${EXISTING_SHA}; bump versionName to publish a new release."
+            echo "Release ${TAG} already exists for commit ${EXISTING_TAG_SHA}; bump versionName to publish a new release."
             exit 0
+          fi
+
+          if [ -n "${EXISTING_TAG_SHA}" ] && [ "${EXISTING_TAG_SHA}" != "${GITHUB_SHA}" ]; then
+            echo "::error::Tag ${TAG} already exists at commit ${EXISTING_TAG_SHA}, refusing to publish APK built from ${GITHUB_SHA}."
+            exit 1
           fi
 
           gh release create "${TAG}" "${APK_NAME}" \

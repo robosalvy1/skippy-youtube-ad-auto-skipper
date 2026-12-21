@@ -35,25 +35,38 @@ class SkipOrchestratorTest {
 
     private val fullWindowBounds = NodeBounds(0, 0, 1080, 2400)
     private val skipBounds = NodeBounds(800, 500, 1040, 580)
+    private val alternateSkipBounds = NodeBounds(700, 620, 960, 700)
 
-    private fun skipTarget(clickableNodeId: Int? = 10, bounds: NodeBounds = skipBounds) =
-        SkipTarget(
-            nodeId = 10,
-            clickableNodeId = clickableNodeId,
-            bounds = bounds,
-            matchedBy = MatchReason.RESOURCE_ID
+    private fun skipTarget(
+        clickableNodeId: Int? = 10,
+        bounds: NodeBounds = skipBounds,
+        resourceId: String? = "skip_ad_button",
+        label: String? = "skip"
+    ) = SkipTarget(
+        nodeId = 10,
+        clickableNodeId = clickableNodeId,
+        bounds = bounds,
+        matchedBy = MatchReason.RESOURCE_ID,
+        identity = SkipTargetIdentity(
+            resourceId = resourceId,
+            normalizedLabel = label,
+            matchedBy = MatchReason.RESOURCE_ID,
+            bounds = bounds
         )
+    )
 
     private fun activeState(
         target: SkipTarget?,
         isAdPlaying: Boolean = target != null,
         isCountdownActive: Boolean = false,
         isActiveWindow: Boolean = true,
-        activeBounds: NodeBounds? = fullWindowBounds,
+        activeWindowId: Int? = if (isActiveWindow) 42 else null,
+        activeBounds: NodeBounds? = if (isActiveWindow && activeWindowId != null) fullWindowBounds else null,
         isOccluded: Boolean = false
     ) = WindowScanState(
         isYouTubePresent = true,
         isYouTubeActiveWindow = isActiveWindow,
+        activeWindowId = activeWindowId,
         activeWindowBounds = activeBounds,
         isTargetOccluded = isOccluded,
         scanResult = AdScanResult(
@@ -66,6 +79,7 @@ class SkipOrchestratorTest {
     private fun nonYouTubeState() = WindowScanState(
         isYouTubePresent = false,
         isYouTubeActiveWindow = false,
+        activeWindowId = null,
         activeWindowBounds = null,
         isTargetOccluded = false,
         scanResult = AdScanResult(null, isAdPlaying = false, isCountdownActive = false)
@@ -83,21 +97,19 @@ class SkipOrchestratorTest {
             clock = { now },
             audioController = audio,
             performAccessibilityClick = { clicks++; true },
-            canDispatchGestureNow = { true },
+            canDispatchGestureNow = { _, _ -> true },
             dispatchTapGesture = { _, _ -> true },
             onSkipConfirmed = { confirmedSkips++ },
             schedulePoll = { scheduledDelay = it },
             cancelPoll = { scheduledDelay = null }
         )
 
-        // First scan clicks the Skip button, but does NOT increment counter yet.
         orchestrator.onScan(activeState(skipTarget()), autoSkipEnabled = true, muteDuringAdsEnabled = false)
         assertEquals(1, clicks)
         assertEquals(0, confirmedSkips)
         assertNotNull(scheduledDelay)
         assertTrue(scheduledDelay!! > SkipOrchestrator.CLICK_COOLDOWN_MS)
 
-        // Next scan sees the Skip button disappeared -> confirms exactly 1 skip.
         now += 700L
         orchestrator.onScan(activeState(target = null, isAdPlaying = false), autoSkipEnabled = true, muteDuringAdsEnabled = false)
         assertEquals(1, confirmedSkips)
@@ -118,7 +130,7 @@ class SkipOrchestratorTest {
             clock = { now },
             audioController = audio,
             performAccessibilityClick = { clicks++; true },
-            canDispatchGestureNow = { true },
+            canDispatchGestureNow = { windowId, _ -> windowId == 42 },
             dispatchTapGesture = { _, cb ->
                 gestures++
                 gestureCallback = cb
@@ -129,19 +141,16 @@ class SkipOrchestratorTest {
             cancelPoll = { scheduledDelay = null }
         )
 
-        // Attempt 1: ACTION_CLICK returns true, scheduled past cooldown
         orchestrator.onScan(activeState(skipTarget()), autoSkipEnabled = true, muteDuringAdsEnabled = false)
         assertEquals(1, clicks)
         assertEquals(0, gestures)
 
-        // Early scan during cooldown must reschedule for remaining cooldown instead of dropping timer
         now += 300L
         orchestrator.onScan(activeState(skipTarget()), autoSkipEnabled = true, muteDuringAdsEnabled = false)
         assertEquals(0, gestures)
         assertNotNull(scheduledDelay)
         assertTrue(scheduledDelay!! >= 350L)
 
-        // After cooldown expires and button is still visible -> escalates to gesture tap
         now += 400L
         orchestrator.onScan(activeState(skipTarget()), autoSkipEnabled = true, muteDuringAdsEnabled = false)
         assertEquals(1, clicks)
@@ -151,67 +160,56 @@ class SkipOrchestratorTest {
         gestureCallback?.invoke(true)
         assertNotNull(scheduledDelay)
 
-        // Button disappears -> counts 1 skip total (not 2)
         now += 400L
         orchestrator.onScan(activeState(target = null, isAdPlaying = false), autoSkipEnabled = true, muteDuringAdsEnabled = false)
         assertEquals(1, confirmedSkips)
     }
 
     @Test
-    fun cancelledGestureIsNotCountedAndRetriesWithinBudget() {
+    fun defersConfirmationWhileGestureInFlightAndDoesNotCountLateCancellation() {
         var now = 1_000L
         val audio = FakeAudioController()
-        var gestures = 0
-        var lastCallback: ((Boolean) -> Unit)? = null
+        var gestureCallback: ((Boolean) -> Unit)? = null
         var confirmedSkips = 0
-        var scheduledDelay: Long? = null
 
         val orchestrator = SkipOrchestrator(
             clock = { now },
             audioController = audio,
             performAccessibilityClick = { false },
-            canDispatchGestureNow = { true },
+            canDispatchGestureNow = { _, _ -> true },
             dispatchTapGesture = { _, cb ->
-                gestures++
-                lastCallback = cb
+                gestureCallback = cb
                 true
             },
             onSkipConfirmed = { confirmedSkips++ },
-            schedulePoll = { scheduledDelay = it },
-            cancelPoll = { scheduledDelay = null }
+            schedulePoll = {},
+            cancelPoll = {}
         )
 
-        // Direct gesture attempt (non-clickable Litho node)
+        // Dispatch gesture (now in flight)
         orchestrator.onScan(activeState(skipTarget(clickableNodeId = null)), autoSkipEnabled = true, muteDuringAdsEnabled = false)
-        assertEquals(1, gestures)
-
-        // System cancels the gesture
-        lastCallback?.invoke(false)
-        assertNotNull(scheduledDelay)
-
-        // Even if button disappeared right after cancellation, a cancelled gesture is not counted
-        now += 200L
+        // Target disappears BEFORE gesture callback returns -> must NOT count yet
+        now += 30L
         orchestrator.onScan(activeState(target = null, isAdPlaying = false), autoSkipEnabled = true, muteDuringAdsEnabled = false)
         assertEquals(0, confirmedSkips)
 
-        // New ad appears -> first gesture cancelled -> retries after cooldown and succeeds
+        // Late cancellation arrives -> still must NOT count
+        gestureCallback?.invoke(false)
+        assertEquals(0, confirmedSkips)
+
+        // Now repeat with gesture succeeding after target disappears -> counts 1 on callback
         now += 500L
         orchestrator.onScan(activeState(skipTarget(clickableNodeId = null)), autoSkipEnabled = true, muteDuringAdsEnabled = false)
-        assertEquals(2, gestures)
-        lastCallback?.invoke(false)
-
-        now += 700L
-        orchestrator.onScan(activeState(skipTarget(clickableNodeId = null)), autoSkipEnabled = true, muteDuringAdsEnabled = false)
-        assertEquals(3, gestures)
-        lastCallback?.invoke(true)
-
-        now += 400L
+        now += 30L
         orchestrator.onScan(activeState(target = null, isAdPlaying = false), autoSkipEnabled = true, muteDuringAdsEnabled = false)
+        assertEquals(0, confirmedSkips)
+
+        gestureCallback?.invoke(true)
         assertEquals(1, confirmedSkips)
     }
 
     @Test
-    fun refusesGestureOutsideActiveYouTubeWindowOrWhenOccluded() {
+    fun refusesGestureWithoutVerifiedActiveWindowIdOrWhenOccluded() {
         var now = 1_000L
         val audio = FakeAudioController()
         var gestures = 0
@@ -220,22 +218,36 @@ class SkipOrchestratorTest {
             clock = { now },
             audioController = audio,
             performAccessibilityClick = { false },
-            canDispatchGestureNow = { true },
+            canDispatchGestureNow = { _, _ -> true },
             dispatchTapGesture = { _, _ -> gestures++; true },
             onSkipConfirmed = {},
             schedulePoll = {},
             cancelPoll = {}
         )
 
-        // Non-active interactive YouTube window (split-screen / PiP) -> never dispatch gesture
+        // Non-active interactive YouTube window
         orchestrator.onScan(
-            activeState(skipTarget(clickableNodeId = null), isActiveWindow = false, activeBounds = null),
+            activeState(skipTarget(clickableNodeId = null), isActiveWindow = false),
             autoSkipEnabled = true,
             muteDuringAdsEnabled = false
         )
         assertEquals(0, gestures)
 
-        // Target occluded by an overlay window -> never dispatch gesture
+        // Active YouTube window missing interactive-window entry (activeWindowId == null)
+        now += 100L
+        orchestrator.onScan(
+            activeState(
+                skipTarget(clickableNodeId = null),
+                isActiveWindow = true,
+                activeWindowId = null,
+                activeBounds = fullWindowBounds
+            ),
+            autoSkipEnabled = true,
+            muteDuringAdsEnabled = false
+        )
+        assertEquals(0, gestures)
+
+        // Occluded target
         now += 100L
         orchestrator.onScan(
             activeState(skipTarget(clickableNodeId = null), isActiveWindow = true, isOccluded = true),
@@ -244,7 +256,7 @@ class SkipOrchestratorTest {
         )
         assertEquals(0, gestures)
 
-        // Target bounds outside active YouTube window -> never dispatch gesture
+        // Bounds outside active window
         now += 100L
         val outsideBounds = NodeBounds(1100, 500, 1300, 580)
         orchestrator.onScan(
@@ -256,7 +268,7 @@ class SkipOrchestratorTest {
     }
 
     @Test
-    fun restoresAudioWhenLeavingYouTubeAfterDirectGesture() {
+    fun restoresAudioWhenYouTubeBecomesInactiveOrUserLeavesAfterGesture() {
         var now = 1_000L
         val audio = FakeAudioController()
         var scheduledDelay: Long? = null
@@ -265,14 +277,14 @@ class SkipOrchestratorTest {
             clock = { now },
             audioController = audio,
             performAccessibilityClick = { false },
-            canDispatchGestureNow = { true },
+            canDispatchGestureNow = { _, _ -> true },
             dispatchTapGesture = { _, _ -> true },
             onSkipConfirmed = {},
             schedulePoll = { scheduledDelay = it },
             cancelPoll = { scheduledDelay = null }
         )
 
-        // Direct gesture while muted must still schedule a follow-up poll
+        // Active YouTube ad -> mutes and dispatches gesture
         orchestrator.onScan(
             activeState(skipTarget(clickableNodeId = null), isAdPlaying = true),
             autoSkipEnabled = true,
@@ -281,11 +293,65 @@ class SkipOrchestratorTest {
         assertTrue(audio.isMuted)
         assertNotNull(scheduledDelay)
 
-        // User leaves YouTube before another accessibility event arrives -> scheduled poll runs & restores audio
-        now += scheduledDelay!!
+        // Another app becomes active while YouTube stays visible in split-screen/PiP -> must unmute immediately
+        now += 400L
+        orchestrator.onScan(
+            activeState(skipTarget(clickableNodeId = null), isAdPlaying = true, isActiveWindow = false),
+            autoSkipEnabled = true,
+            muteDuringAdsEnabled = true
+        )
+        assertFalse(audio.isMuted)
+
+        // Leave YouTube completely -> remains unmuted and cancels polling
+        now += 400L
         orchestrator.onScan(nonYouTubeState(), autoSkipEnabled = true, muteDuringAdsEnabled = true)
         assertFalse(audio.isMuted)
         assertNull(scheduledDelay)
+    }
+
+    @Test
+    fun startsFreshAttemptWhenReplacedByDifferentSkipControl() {
+        var now = 1_000L
+        val audio = FakeAudioController()
+        var clicks = 0
+        var confirmedSkips = 0
+
+        val orchestrator = SkipOrchestrator(
+            clock = { now },
+            audioController = audio,
+            performAccessibilityClick = { clicks++; true },
+            canDispatchGestureNow = { _, _ -> false },
+            dispatchTapGesture = { _, _ -> false },
+            onSkipConfirmed = { confirmedSkips++ },
+            schedulePoll = {},
+            cancelPoll = {}
+        )
+
+        // Exhaust all retries on Control A
+        val controlA = skipTarget(bounds = skipBounds, resourceId = "skip_ad_button")
+        orchestrator.onScan(activeState(controlA), autoSkipEnabled = true, muteDuringAdsEnabled = false)
+        now += 700L
+        orchestrator.onScan(activeState(controlA), autoSkipEnabled = true, muteDuringAdsEnabled = false)
+        now += 700L
+        orchestrator.onScan(activeState(controlA), autoSkipEnabled = true, muteDuringAdsEnabled = false)
+        assertEquals(3, clicks)
+
+        // Further scan on Control A does not click (budget exhausted)
+        now += 700L
+        orchestrator.onScan(activeState(controlA), autoSkipEnabled = true, muteDuringAdsEnabled = false)
+        assertEquals(3, clicks)
+
+        // Control B replaces Control A directly -> gets a fresh attempt immediately
+        val controlB = skipTarget(bounds = alternateSkipBounds, resourceId = "modern_skip_ad_text")
+        now += 100L
+        orchestrator.onScan(activeState(controlB), autoSkipEnabled = true, muteDuringAdsEnabled = false)
+        assertEquals(4, clicks)
+        assertEquals(1, confirmedSkips)
+
+        // Control B disappears -> confirms second skip
+        now += 300L
+        orchestrator.onScan(activeState(target = null, isAdPlaying = false), autoSkipEnabled = true, muteDuringAdsEnabled = false)
+        assertEquals(2, confirmedSkips)
     }
 
     @Test
@@ -298,20 +364,18 @@ class SkipOrchestratorTest {
             clock = { now },
             audioController = audio,
             performAccessibilityClick = { true },
-            canDispatchGestureNow = { true },
+            canDispatchGestureNow = { _, _ -> true },
             dispatchTapGesture = { _, _ -> true },
             onSkipConfirmed = { confirmedSkips++ },
             schedulePoll = {},
             cancelPoll = {}
         )
 
-        // Ad 1 skipped
         orchestrator.onScan(activeState(skipTarget()), autoSkipEnabled = true, muteDuringAdsEnabled = false)
         now += 300L
         orchestrator.onScan(activeState(target = null, isAdPlaying = true, isCountdownActive = true), autoSkipEnabled = true, muteDuringAdsEnabled = false)
         assertEquals(1, confirmedSkips)
 
-        // Ad 2 appears just 800ms later (well under any legacy 2500ms dedupe window)
         now += 800L
         orchestrator.onScan(activeState(skipTarget()), autoSkipEnabled = true, muteDuringAdsEnabled = false)
         now += 300L

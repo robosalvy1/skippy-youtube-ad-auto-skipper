@@ -1,6 +1,7 @@
 package com.skippy.adskipper.engine
 
 import java.util.Locale
+import kotlin.math.abs
 
 enum class MatchReason {
     RESOURCE_ID,
@@ -8,11 +9,33 @@ enum class MatchReason {
     CONTEXTUAL_SKIP_LABEL
 }
 
+data class SkipTargetIdentity(
+    val resourceId: String?,
+    val normalizedLabel: String?,
+    val matchedBy: MatchReason,
+    val bounds: NodeBounds
+) {
+    fun matchesSameControl(other: SkipTargetIdentity): Boolean {
+        if (matchedBy != other.matchedBy) return false
+        if (resourceId != other.resourceId) return false
+        if (normalizedLabel != other.normalizedLabel) return false
+        return abs(bounds.left - other.bounds.left) <= POSITION_JITTER_PX &&
+            abs(bounds.top - other.bounds.top) <= POSITION_JITTER_PX &&
+            abs(bounds.right - other.bounds.right) <= POSITION_JITTER_PX &&
+            abs(bounds.bottom - other.bounds.bottom) <= POSITION_JITTER_PX
+    }
+
+    companion object {
+        private const val POSITION_JITTER_PX = 24
+    }
+}
+
 data class SkipTarget(
     val nodeId: Int,
     val clickableNodeId: Int?,
     val bounds: NodeBounds,
-    val matchedBy: MatchReason
+    val matchedBy: MatchReason,
+    val identity: SkipTargetIdentity
 )
 
 data class AdScanResult(
@@ -170,6 +193,7 @@ object SkipButtonMatcher {
             node = root,
             playerSubtreeRootId = null,
             inDialog = false,
+            inRejectedSkipControl = false,
             ancestors = ArrayList(),
             context = context
         )
@@ -256,6 +280,7 @@ object SkipButtonMatcher {
         node: NodeSnapshot,
         playerSubtreeRootId: Int?,
         inDialog: Boolean,
+        inRejectedSkipControl: Boolean,
         ancestors: MutableList<NodeSnapshot>,
         context: TreeContext
     ) {
@@ -301,7 +326,8 @@ object SkipButtonMatcher {
             }
         }
 
-        // Evaluate readiness uniformly BEFORE any candidate matching path
+        // Evaluate readiness uniformly BEFORE any candidate matching path, and propagate rejection to descendants.
+        var nextInRejectedSkipControl = inRejectedSkipControl
         val isExplicitSkipId = shortId != null && shortId in EXPLICIT_SKIP_AD_RESOURCE_IDS
         val isGenericSkipId = shortId != null && shortId in GENERIC_SKIP_RESOURCE_IDS
         val isExplicitSkipLabel = (normalizedText in EXPLICIT_SKIP_AD_LABELS) ||
@@ -310,13 +336,14 @@ object SkipButtonMatcher {
             (normalizedDesc in SINGLE_WORD_SKIP_LABELS)
 
         val isPotentialCandidate = isExplicitSkipId || isGenericSkipId || isExplicitSkipLabel || isSingleWordSkipLabel
-        if (isPotentialCandidate && !nowInDialog) {
+        if (isPotentialCandidate && !nowInDialog && !inRejectedSkipControl) {
             val subtreeLabels = collectSubtreeLabels(node)
             val looksNotReady = isCountdownOrNotReady(normalizedText) ||
                 isCountdownOrNotReady(normalizedDesc) ||
                 subtreeLabels.any { isCountdownOrNotReady(it) }
 
             if (looksNotReady) {
+                nextInRejectedSkipControl = true
                 if (isExplicitSkipId || currentPlayerRootId != null) {
                     context.hasCountdownText = true
                     if (currentPlayerRootId != null) {
@@ -325,6 +352,7 @@ object SkipButtonMatcher {
                 }
             } else if (node.isVisibleToUser && node.isEnabled && node.bounds.isNonEmpty) {
                 val clickableId = findClickableNodeId(node, ancestors)
+                val primaryLabel = normalizedText.ifEmpty { normalizedDesc.ifEmpty { null } }
                 when {
                     isExplicitSkipId -> {
                         context.explicitResourceIdCandidates.add(
@@ -332,7 +360,13 @@ object SkipButtonMatcher {
                                 nodeId = node.id,
                                 clickableNodeId = clickableId,
                                 bounds = node.bounds,
-                                matchedBy = MatchReason.RESOURCE_ID
+                                matchedBy = MatchReason.RESOURCE_ID,
+                                identity = SkipTargetIdentity(
+                                    resourceId = shortId,
+                                    normalizedLabel = primaryLabel,
+                                    matchedBy = MatchReason.RESOURCE_ID,
+                                    bounds = node.bounds
+                                )
                             )
                         )
                     }
@@ -344,7 +378,13 @@ object SkipButtonMatcher {
                                     nodeId = node.id,
                                     clickableNodeId = clickableId,
                                     bounds = node.bounds,
-                                    matchedBy = MatchReason.RESOURCE_ID
+                                    matchedBy = MatchReason.RESOURCE_ID,
+                                    identity = SkipTargetIdentity(
+                                        resourceId = shortId,
+                                        normalizedLabel = primaryLabel,
+                                        matchedBy = MatchReason.RESOURCE_ID,
+                                        bounds = node.bounds
+                                    )
                                 ),
                                 playerSubtreeRootId = currentPlayerRootId,
                                 inDialog = nowInDialog
@@ -358,7 +398,13 @@ object SkipButtonMatcher {
                                 nodeId = node.id,
                                 clickableNodeId = clickableId,
                                 bounds = node.bounds,
-                                matchedBy = MatchReason.EXPLICIT_SKIP_AD_LABEL
+                                matchedBy = MatchReason.EXPLICIT_SKIP_AD_LABEL,
+                                identity = SkipTargetIdentity(
+                                    resourceId = shortId,
+                                    normalizedLabel = primaryLabel,
+                                    matchedBy = MatchReason.EXPLICIT_SKIP_AD_LABEL,
+                                    bounds = node.bounds
+                                )
                             )
                         )
                     }
@@ -370,7 +416,13 @@ object SkipButtonMatcher {
                                     nodeId = node.id,
                                     clickableNodeId = clickableId,
                                     bounds = node.bounds,
-                                    matchedBy = MatchReason.CONTEXTUAL_SKIP_LABEL
+                                    matchedBy = MatchReason.CONTEXTUAL_SKIP_LABEL,
+                                    identity = SkipTargetIdentity(
+                                        resourceId = shortId,
+                                        normalizedLabel = primaryLabel,
+                                        matchedBy = MatchReason.CONTEXTUAL_SKIP_LABEL,
+                                        bounds = node.bounds
+                                    )
                                 ),
                                 playerSubtreeRootId = currentPlayerRootId,
                                 inDialog = nowInDialog
@@ -383,7 +435,14 @@ object SkipButtonMatcher {
 
         ancestors.add(node)
         for (child in node.children) {
-            collectContext(child, currentPlayerRootId, nowInDialog, ancestors, context)
+            collectContext(
+                node = child,
+                playerSubtreeRootId = currentPlayerRootId,
+                inDialog = nowInDialog,
+                inRejectedSkipControl = nextInRejectedSkipControl,
+                ancestors = ancestors,
+                context = context
+            )
         }
         ancestors.removeAt(ancestors.lastIndex)
     }

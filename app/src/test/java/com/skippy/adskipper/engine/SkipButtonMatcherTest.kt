@@ -461,4 +461,28 @@ class SkipButtonMatcherTest {
         assertTrue(result.isAdPlaying)
         assertEquals(3, result.skipTarget?.clickableNodeId)
     }
+
+    @Test
+    fun propagatesCountdownRejectionToSkipAdDescendants() {
+        val root = node(
+            id = 1,
+            viewId = "com.google.android.youtube:id/watch_player",
+            children = listOf(
+                node(
+                    id = 2,
+                    viewId = "com.google.android.youtube:id/skip_ad_button_container",
+                    isClickable = true,
+                    children = listOf(
+                        node(id = 3, text = "5", isClickable = false),
+                        node(id = 4, contentDescription = "Skip ad", isClickable = false)
+                    )
+                )
+            )
+        )
+
+        val result = SkipButtonMatcher.analyze(root)
+        assertNull(result.skipTarget)
+        assertTrue(result.isAdPlaying)
+        assertTrue(result.isCountdownActive)
+    }
 }

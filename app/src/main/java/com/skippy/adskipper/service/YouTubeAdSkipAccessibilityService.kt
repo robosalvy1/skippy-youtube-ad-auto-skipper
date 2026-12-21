@@ -44,8 +44,8 @@ class YouTubeAdSkipAccessibilityService : AccessibilityService() {
                 val node = currentNodeRegistry?.get(nodeId)
                 node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
             },
-            canDispatchGestureNow = { bounds ->
-                revalidateActiveYouTubeWindowForGesture(bounds)
+            canDispatchGestureNow = { expectedWindowId, bounds ->
+                revalidateActiveYouTubeWindowForGesture(expectedWindowId, bounds)
             },
             dispatchTapGesture = { bounds, onResult ->
                 dispatchTapGesture(bounds, onResult)
@@ -121,6 +121,7 @@ class YouTubeAdSkipAccessibilityService : AccessibilityService() {
                 state = WindowScanState(
                     isYouTubePresent = false,
                     isYouTubeActiveWindow = false,
+                    activeWindowId = null,
                     activeWindowBounds = null,
                     isTargetOccluded = false,
                     scanResult = SkipButtonMatcher.analyze(null)
@@ -138,7 +139,7 @@ class YouTubeAdSkipAccessibilityService : AccessibilityService() {
             val snapshot = buildSnapshot(context.rootNode, nodeRegistry) { nextId++ }
             val result = SkipButtonMatcher.analyze(snapshot)
             val targetBounds = result.skipTarget?.bounds
-            val occluded = if (targetBounds != null && context.isActiveWindow) {
+            val occluded = if (targetBounds != null && context.isActiveWindow && context.activeWindowId != null) {
                 context.higherWindowBounds.any { overlay ->
                     overlay.contains(targetBounds.centerX, targetBounds.centerY)
                 }
@@ -150,6 +151,7 @@ class YouTubeAdSkipAccessibilityService : AccessibilityService() {
                 state = WindowScanState(
                     isYouTubePresent = true,
                     isYouTubeActiveWindow = context.isActiveWindow,
+                    activeWindowId = context.activeWindowId,
                     activeWindowBounds = context.activeWindowBounds,
                     isTargetOccluded = occluded,
                     scanResult = result
@@ -166,6 +168,7 @@ class YouTubeAdSkipAccessibilityService : AccessibilityService() {
     private data class YouTubeWindowContext(
         val rootNode: AccessibilityNodeInfo,
         val isActiveWindow: Boolean,
+        val activeWindowId: Int?,
         val activeWindowBounds: NodeBounds?,
         val higherWindowBounds: List<NodeBounds>
     )
@@ -177,7 +180,7 @@ class YouTubeAdSkipAccessibilityService : AccessibilityService() {
         try {
             if (activeRoot != null && activeRoot.packageName?.toString() == YOUTUBE_PACKAGE) {
                 val activeWindowId = activeRoot.windowId
-                var activeLayer = Int.MIN_VALUE
+                var activeLayer: Int? = null
                 var activeBounds: NodeBounds? = null
 
                 for (window in interactiveWindows) {
@@ -187,14 +190,12 @@ class YouTubeAdSkipAccessibilityService : AccessibilityService() {
                         break
                     }
                 }
-                if (activeBounds == null) {
-                    val rect = Rect()
-                    activeRoot.getBoundsInScreen(rect)
-                    activeBounds = NodeBounds(rect.left, rect.top, rect.right, rect.bottom)
-                }
 
+                // Require a matching interactive-window entry so layer & occlusion checks are verifiable.
+                val verifiedWindowId = if (activeLayer != null && activeBounds != null) activeWindowId else null
+                val verifiedBounds = if (verifiedWindowId != null) activeBounds else null
                 val higherBounds = mutableListOf<NodeBounds>()
-                if (activeLayer != Int.MIN_VALUE) {
+                if (activeLayer != null) {
                     for (window in interactiveWindows) {
                         if (window.id != activeWindowId && window.layer > activeLayer) {
                             val b = windowBoundsOf(window)
@@ -206,7 +207,8 @@ class YouTubeAdSkipAccessibilityService : AccessibilityService() {
                 return YouTubeWindowContext(
                     rootNode = activeRoot,
                     isActiveWindow = true,
-                    activeWindowBounds = activeBounds,
+                    activeWindowId = verifiedWindowId,
+                    activeWindowBounds = verifiedBounds,
                     higherWindowBounds = higherBounds
                 )
             }
@@ -215,13 +217,14 @@ class YouTubeAdSkipAccessibilityService : AccessibilityService() {
                 runCatching { activeRoot.recycle() }
             }
 
-            // Non-active interactive YouTube window (e.g. split-screen/PiP): ACTION_CLICK only, never gesture.
+            // Non-active interactive YouTube window (e.g. split-screen/PiP): ACTION_CLICK only, never gesture or mute.
             for (window in interactiveWindows) {
                 val windowRoot = window.root ?: continue
                 if (windowRoot.packageName?.toString() == YOUTUBE_PACKAGE) {
                     return YouTubeWindowContext(
                         rootNode = windowRoot,
                         isActiveWindow = false,
+                        activeWindowId = null,
                         activeWindowBounds = null,
                         higherWindowBounds = emptyList()
                     )
@@ -237,7 +240,10 @@ class YouTubeAdSkipAccessibilityService : AccessibilityService() {
     }
 
     @Suppress("DEPRECATION")
-    private fun revalidateActiveYouTubeWindowForGesture(targetBounds: NodeBounds): Boolean {
+    private fun revalidateActiveYouTubeWindowForGesture(
+        expectedWindowId: Int,
+        targetBounds: NodeBounds
+    ): Boolean {
         if (!targetBounds.isNonEmpty) return false
         val activeRoot = rootInActiveWindow ?: return false
         val interactiveWindows = windows.orEmpty()
@@ -245,36 +251,34 @@ class YouTubeAdSkipAccessibilityService : AccessibilityService() {
             if (activeRoot.packageName?.toString() != YOUTUBE_PACKAGE) {
                 return false
             }
+            if (activeRoot.windowId != expectedWindowId) {
+                return false
+            }
 
-            val activeWindowId = activeRoot.windowId
-            var activeLayer = Int.MIN_VALUE
+            var activeLayer: Int? = null
             var activeBounds: NodeBounds? = null
-
             for (window in interactiveWindows) {
-                if (window.id == activeWindowId) {
+                if (window.id == expectedWindowId) {
                     activeLayer = window.layer
                     activeBounds = windowBoundsOf(window)
                     break
                 }
             }
-            if (activeBounds == null) {
-                val rect = Rect()
-                activeRoot.getBoundsInScreen(rect)
-                activeBounds = NodeBounds(rect.left, rect.top, rect.right, rect.bottom)
-            }
 
-            if (!activeBounds.contains(targetBounds.centerX, targetBounds.centerY) ||
-                !activeBounds.containsBounds(targetBounds)
+            // Reject gesture if active window is missing from interactive windows (layer/occlusion unverifiable).
+            val verifiedLayer = activeLayer ?: return false
+            val verifiedBounds = activeBounds ?: return false
+
+            if (!verifiedBounds.contains(targetBounds.centerX, targetBounds.centerY) ||
+                !verifiedBounds.containsBounds(targetBounds)
             ) {
                 return false
             }
 
-            if (activeLayer != Int.MIN_VALUE) {
-                for (window in interactiveWindows) {
-                    if (window.id != activeWindowId && window.layer > activeLayer) {
-                        if (windowBoundsOf(window).contains(targetBounds.centerX, targetBounds.centerY)) {
-                            return false
-                        }
+            for (window in interactiveWindows) {
+                if (window.id != expectedWindowId && window.layer > verifiedLayer) {
+                    if (windowBoundsOf(window).contains(targetBounds.centerX, targetBounds.centerY)) {
+                        return false
                     }
                 }
             }
