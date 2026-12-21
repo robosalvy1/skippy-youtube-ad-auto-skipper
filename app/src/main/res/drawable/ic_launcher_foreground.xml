@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Clean fast-skip symbol centered inside adaptive icon safe zone -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,36 L58,54 L34,72 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M62,36 L69,36 A2,2 0 0,1 71,38 L71,70 A2,2 0 0,1 69,72 L62,72 A2,2 0 0,1 60,70 L60,38 A2,2 0 0,1 62,36 Z" />
+</vector>

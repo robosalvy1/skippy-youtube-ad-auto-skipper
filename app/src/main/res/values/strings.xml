@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Skippy</string>
+    <string name="header_subtitle">YouTube Ad Auto-Skipper · 100% Offline</string>
+
+    <string name="accessibility_service_label">Skippy YouTube Ad Skipper</string>
+    <string name="accessibility_service_description">Automatically taps YouTube\'s Skip button as soon as it appears. Runs only inside YouTube with no internet access.</string>
+
+    <string name="status_setup_title">Setup Required</string>
+    <string name="status_setup_subtitle">Turn on Skippy in Android Accessibility settings so it can tap YouTube\'s Skip button automatically.</string>
+    <string name="action_enable_accessibility">Open Accessibility Settings</string>
+    <string name="restricted_settings_hint">Android 13+ sideloaded APK? If Accessibility is grayed out, open App Info below, tap ⋮ (top-right) → Allow restricted settings, then enable Skippy.</string>
+    <string name="action_open_app_info">Open App Info</string>
+
+    <string name="status_active_title">Active &amp; Ready</string>
+    <string name="status_active_subtitle">Skippy is listening for YouTube\'s Skip button and will tap it automatically with zero input.</string>
+
+    <string name="status_paused_title">Paused</string>
+    <string name="status_paused_subtitle">Accessibility is connected, but Auto-Skip is switched off below.</string>
+
+    <string name="toggle_auto_skip_title">Auto-Skip YouTube Ads</string>
+    <string name="toggle_auto_skip_subtitle">Instantly taps the Skip button as soon as it pops up</string>
+
+    <string name="toggle_mute_ads_title">Mute Audio During Ads</string>
+    <string name="toggle_mute_ads_subtitle">Silences media volume during ads and restores it when your video plays</string>
+
+    <string name="stats_title">ADS SKIPPED</string>
+    <string name="last_skipped_never">No ads skipped yet — open YouTube to test</string>
+    <string name="last_skipped_value">Last skipped %1$s</string>
+    <string name="action_reset">Reset</string>
+
+    <string name="privacy_footer">No internet permission · Runs only on YouTube · Zero bloat</string>
+    <string name="version_footer">Skippy v%1$s</string>
+</resources>
